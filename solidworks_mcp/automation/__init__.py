@@ -8,10 +8,13 @@ from .base import SolidWorksAutomation as _BaseAutomation
 from .documents import DocumentOperations
 from .sketches import SketchOperations
 from .features import FeatureOperations
+from .editing import EditingOperations
+from .output import OutputOperations
 
 
 class SolidWorksAutomation(_BaseAutomation, DocumentOperations, 
-                           SketchOperations, FeatureOperations):
+                           SketchOperations, FeatureOperations,
+                           EditingOperations, OutputOperations):
     """
     Complete SolidWorks automation class
     
@@ -20,6 +23,8 @@ class SolidWorksAutomation(_BaseAutomation, DocumentOperations,
     - Documents: Create, open, save, close documents
     - Sketches: Create sketches, draw 2D geometry
     - Features: Extrude, cut, fillet, chamfer
+    - Editing: Find geometry, dimensions, screenshots, checks, undo
+    - Output: Rebuild, materials, measure, export
     
     Example:
         sw = SolidWorksAutomation()
@@ -38,4 +43,6 @@ __all__ = [
     "DocumentOperations",
     "SketchOperations", 
     "FeatureOperations",
+    "EditingOperations",
+    "OutputOperations",
 ]

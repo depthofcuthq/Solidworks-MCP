@@ -16,6 +16,7 @@ Fixes v4.0.0:
 - NEW: get_sketch_status tool for diagnostics
 """
 
+import base64
 import io
 import sys
 import json
@@ -27,10 +28,11 @@ from pathlib import Path
 # MCP imports
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
-from mcp.types import Tool, TextContent
+from mcp.types import ImageContent, Tool, TextContent
 
 # Local imports
 from .automation import SolidWorksAutomation
+from .automation.editing import VIEWS
 from .constants import SwErrors
 from .config import get_config, save_config
 from .utils import get_solidworks_info, set_default_unit
@@ -58,9 +60,50 @@ server = Server("solidworks-mcp-server")
 # Tool Definitions
 # ============================================================================
 
+# Tools that take an optional "document". Reading tools look at it where it is;
+# editing tools make it the active document first.
+READ_TOOLS = {
+    "get_document_info", "list_features", "get_sketch_status", "find_edges",
+    "find_faces", "get_dimensions", "list_components", "check_model",
+    "save_document", "close_document", "measure", "export",
+}
+EDIT_TOOLS = {
+    "create_sketch", "create_sketch_on_face", "draw_line", "draw_circle",
+    "draw_rectangle", "draw_arc", "draw_polygon", "close_sketch",
+    "extrude_sketch", "cut_extrude", "fillet_edges", "chamfer_edges",
+    "set_dimensions", "undo", "screenshot", "rebuild",
+}
+
+UNIT = {"type": "string", "description": "Unit (mm, cm, m, inch); default from set_units"}
+AT = {f"at_{a}": {"type": "number", "description": f"Lies entirely at this {a.upper()}"}
+      for a in "xyz"}
+FIND_COMMON = {
+    "radius": {"type": "number"},
+    "diameter": {"type": "number"},
+    **AT,
+    "near": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+             "description": "[x, y, z]: sort nearest first"},
+    "limit": {"type": "integer", "default": 50},
+    "unit": UNIT,
+}
+
+
 @server.list_tools()
 async def list_tools() -> list[Tool]:
     """List all available SolidWorks tools"""
+    tools = _tool_definitions()
+    for tool in tools:
+        if tool.name in READ_TOOLS | EDIT_TOOLS:
+            tool.inputSchema["properties"]["document"] = {
+                "type": "string",
+                "description": "Open document to work on, by file name or path, including "
+                               "parts loaded by an assembly (default: the active document)"
+                               + ("; it becomes the active document"
+                                  if tool.name in EDIT_TOOLS else "")}
+    return tools
+
+
+def _tool_definitions() -> list[Tool]:
     return [
         # Connection Tools
         Tool(
@@ -98,7 +141,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="save_document",
-            description="Save the active document.",
+            description="Save a document.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -109,11 +152,12 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="close_document",
-            description="Close the active document.",
+            description="Close a document. Refuses if changes would be lost, unless save or discard is set.",
             inputSchema={
                 "type": "object",
                 "properties": {
-                    "save": {"type": "boolean", "default": False, "description": "Save before closing"}
+                    "save": {"type": "boolean", "default": False, "description": "Save before closing"},
+                    "discard": {"type": "boolean", "default": False, "description": "Close and lose unsaved changes"}
                 },
                 "required": []
             }
@@ -148,10 +192,11 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="create_sketch_on_face",
-            description="Create a new sketch on an existing body face (by 3D coordinates). Use for cut-extrude on faces instead of reference planes.",
+            description="Create a new sketch on a flat body face, given by ID or by a point on it.",
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "face": {"type": "string", "description": "Face ID from find_faces (instead of x, y, z)"},
                     "x": {"type": "number", "default": 0, "description": "X coordinate on the face"},
                     "y": {"type": "number", "default": 0, "description": "Y coordinate on the face"},
                     "z": {"type": "number", "default": 0, "description": "Z coordinate on the face"},
@@ -239,12 +284,14 @@ async def list_tools() -> list[Tool]:
         # Feature Tools
         Tool(
             name="extrude_sketch",
-            description="Extrude the active sketch (Boss-Extrude).",
+            description="Extrude a sketch (Boss-Extrude). Closes the sketch if open. Reports the new feature and the volume change.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "depth": {"type": "number", "default": 10, "description": "Extrusion depth"},
                     "both_directions": {"type": "boolean", "default": False, "description": "Extrude in both directions"},
+                    "sketch": {"type": "string", "description": "Sketch to use, by name (default: the open sketch, else the last one if unused)"},
+                    "reverse": {"type": "boolean", "default": False, "description": "Go the other way"},
                     "unit": {"type": "string", "description": "Unit"}
                 },
                 "required": []
@@ -252,13 +299,15 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="cut_extrude",
-            description="Cut extrude to remove material.",
+            description="Cut material with a sketch. Closes the sketch if open. Reports the new feature and the volume change.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "depth": {"type": "number", "default": 10, "description": "Cut depth"},
                     "through_all": {"type": "boolean", "default": False, "description": "Cut through all"},
                     "both_directions": {"type": "boolean", "default": False, "description": "Cut both directions"},
+                    "sketch": {"type": "string", "description": "Sketch to use, by name (default: the open sketch, else the last one if unused)"},
+                    "reverse": {"type": "boolean", "default": False, "description": "Go the other way"},
                     "unit": {"type": "string", "description": "Unit"}
                 },
                 "required": []
@@ -266,10 +315,11 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="fillet_edges",
-            description="Add fillet to selected edges.",
+            description="Fillet edges.",
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "edges": {"type": "array", "items": {"type": "string"}, "description": "IDs from find_edges, or face IDs for all edges of a face (default: what is selected in SolidWorks)"},
                     "radius": {"type": "number", "default": 2, "description": "Fillet radius"},
                     "unit": {"type": "string", "description": "Unit"}
                 },
@@ -278,10 +328,11 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="chamfer_edges",
-            description="Add chamfer to selected edges.",
+            description="Chamfer edges.",
             inputSchema={
                 "type": "object",
                 "properties": {
+                    "edges": {"type": "array", "items": {"type": "string"}, "description": "IDs from find_edges (default: what is selected in SolidWorks)"},
                     "distance": {"type": "number", "default": 2, "description": "Chamfer distance"},
                     "angle": {"type": "number", "default": 45, "description": "Chamfer angle (degrees)"},
                     "unit": {"type": "string", "description": "Unit"}
@@ -293,6 +344,191 @@ async def list_tools() -> list[Tool]:
             name="list_features",
             description="List all features in the model.",
             inputSchema={"type": "object", "properties": {}, "required": []}
+        ),
+        
+        # Inspection and Editing Tools
+        Tool(
+            name="find_edges",
+            description="Find edges of a part by shape, direction, size and position. Returns IDs for "
+                        "fillet_edges and chamfer_edges. IDs stay valid while the model is edited.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": ["line", "circle", "other"], "description": "circle includes arcs"},
+                    "direction": {"type": "string", "enum": ["x", "y", "z"], "description": "Lines parallel to this axis, or circles around it"},
+                    "min_length": {"type": "number"},
+                    "max_length": {"type": "number"},
+                    "face": {"type": "string", "description": "Only edges of this face ID"},
+                    **FIND_COMMON
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="find_faces",
+            description="Find faces of a part by shape, direction, size and position. Returns IDs for "
+                        "create_sketch_on_face, find_edges and fillet_edges. A hole may be split into two faces.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": ["plane", "hole", "cylinder", "other"], "description": "hole = inside of a cylinder, cylinder = outside"},
+                    "facing": {"type": "string", "enum": ["x", "-x", "y", "-y", "z", "-z"], "description": "Planes whose outward normal points this way"},
+                    "axis": {"type": "string", "enum": ["x", "y", "z"], "description": "Holes and cylinders along this axis"},
+                    **FIND_COMMON
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="get_dimensions",
+            description="List a model's dimensions and current values, e.g. D1@Sketch1. In an assembly these are the mate dimensions.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "contains": {"type": "string", "description": "Only names containing this, e.g. a feature name"},
+                    "unit": UNIT
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="set_dimensions",
+            description="Change one or more dimensions in the active configuration and rebuild once. "
+                        "If anything fails, the old values are put back.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "changes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "From get_dimensions, e.g. D1@Boss-Extrude1"},
+                                "value": {"type": "number", "description": "New value (angles in degrees)"}
+                            },
+                            "required": ["name", "value"]
+                        }
+                    },
+                    "unit": UNIT,
+                    "keep_on_error": {"type": "boolean", "default": False, "description": "Keep the new values even if the rebuild fails"}
+                },
+                "required": ["changes"]
+            }
+        ),
+        Tool(
+            name="screenshot",
+            description="Picture of the model. The view in SolidWorks is put back afterwards.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "view": {"type": "string", "enum": ["current", *VIEWS], "default": "current", "description": "Any view but current is zoomed to fit"},
+                    "width": {"type": "integer", "default": 1000},
+                    "height": {"type": "integer", "default": 700}
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="list_components",
+            description="Assembly tree with quantities, file paths and suppressed state.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "contains": {"type": "string", "description": "Only component names containing this"}
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="check_model",
+            description="Rebuild errors, whether a rebuild is due, size, volume, mass, material and "
+                        "unsaved changes. Changes nothing.",
+            inputSchema={"type": "object", "properties": {"unit": UNIT}, "required": []}
+        ),
+        Tool(
+            name="undo",
+            description="Undo the last steps in SolidWorks and report what changed. The undo list is shared "
+                        "with the user, so it can also undo their own edits.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "steps": {"type": "integer", "default": 1, "minimum": 1, "maximum": 20}
+                },
+                "required": []
+            }
+        ),
+        
+        Tool(
+            name="rebuild",
+            description="Rebuild a document and report errors and any change in size. Rebuild an assembly "
+                        "after editing its parts, or its layout stays out of date.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "force": {"type": "boolean", "default": False, "description": "Rebuild every feature, even if up to date"},
+                    "unit": UNIT
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="set_material",
+            description="Set the material of one or more open parts, or look up material names with search. "
+                        "Sets the configurations in use. Nothing changes if any name is wrong. Does not save.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "assignments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "material": {"type": "string", "description": "Exact material name, e.g. 6061 Alloy"},
+                                "parts": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Open parts, by file name"}
+                            },
+                            "required": ["material", "parts"]
+                        }
+                    },
+                    "search": {"type": "string", "description": "List materials matching these words, instead of setting any"},
+                    "all_configurations": {"type": "boolean", "default": False},
+                    "include_toolbox": {"type": "boolean", "default": False, "description": "Allow shared Toolbox library parts to be changed"}
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="measure",
+            description="Clearance between two components of an assembly, distance and angle between two faces "
+                        "or edges, or the size of one face or edge.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string"},
+                        "description": "In a part: IDs such as F1. In an assembly: a component such as "
+                                       "Plate-1 or Sub-1/Plate-1, or a face or edge on one, such as Plate-1:F1"
+                    },
+                    "unit": UNIT
+                },
+                "required": ["items"]
+            }
+        ),
+        Tool(
+            name="export",
+            description="Export a part or assembly as STEP or STL (mm), or a flat face of a part with its holes "
+                        "as DXF, chosen by the file extension.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "filepath": {"type": "string", "description": "Full path ending in .step, .stp, .stl or .dxf"},
+                    "face": {"type": "string", "description": "DXF: face ID from find_faces (default: the largest flat face)"},
+                    "quality": {"type": "string", "enum": ["coarse", "fine"], "description": "STL (default: the user's setting)"},
+                    "overwrite": {"type": "boolean", "default": False},
+                    "unit": UNIT
+                },
+                "required": ["filepath"]
+            }
         ),
         
         # Sketch Management Tools
@@ -341,6 +577,20 @@ async def list_tools() -> list[Tool]:
 # Result Formatter
 # ============================================================================
 
+def _compact_json(data) -> str:
+    """JSON with one line per field, and one line per item in a list of objects"""
+    if not isinstance(data, dict):
+        return json.dumps(data)
+    fields = []
+    for key, value in data.items():
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            text = "[\n    " + ",\n    ".join(json.dumps(v) for v in value) + "\n  ]"
+        else:
+            text = json.dumps(value)
+        fields.append(f"  {json.dumps(key)}: {text}")
+    return "{\n" + ",\n".join(fields) + "\n}"
+
+
 def format_result(r: Dict) -> str:
     """Format result dictionary as readable text"""
     status = "SUCCESS" if r["success"] else "ERROR"
@@ -350,7 +600,7 @@ def format_result(r: Dict) -> str:
         lines.append(f"Error Code: {r['error_code']} ({r['error_name']})")
     
     if r.get("data"):
-        lines.append("Details: " + json.dumps(r["data"], indent=2))
+        lines.append("Details: " + _compact_json(r["data"]))
     
     return "\n".join(lines)
 
@@ -360,13 +610,21 @@ def format_result(r: Dict) -> str:
 # ============================================================================
 
 @server.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+async def call_tool(name: str, arguments: dict) -> list[TextContent | ImageContent]:
     """Handle MCP tool calls"""
     try:
         logger.info(f"Tool: {name}, Args: {arguments}")
         
+        result = None
+        document = arguments.get("document")
+        if document and name in READ_TOOLS | EDIT_TOOLS:
+            result = sw_automation.use_document(document, activate=name in EDIT_TOOLS)
+        
         # Connection Tools
-        if name == "connect_solidworks":
+        if result is not None:
+            pass  # the requested document is not available
+        
+        elif name == "connect_solidworks":
             result = sw_automation.connect()
         
         elif name == "get_solidworks_info":
@@ -393,7 +651,10 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             result = sw_automation.save_document(arguments.get("filepath"))
         
         elif name == "close_document":
-            result = sw_automation.close_document(arguments.get("save", False))
+            result = sw_automation.close_document(
+                arguments.get("save", False),
+                arguments.get("discard", False)
+            )
         
         elif name == "get_document_info":
             result = sw_automation.get_document_info()
@@ -410,7 +671,8 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 arguments.get("x", 0),
                 arguments.get("y", 0),
                 arguments.get("z", 0),
-                arguments.get("unit")
+                arguments.get("unit"),
+                arguments.get("face")
             )
         
         elif name == "draw_line":
@@ -463,7 +725,9 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             result = sw_automation.extrude_sketch(
                 arguments.get("depth", 10),
                 arguments.get("both_directions", False),
-                arguments.get("unit")
+                arguments.get("unit"),
+                arguments.get("sketch"),
+                arguments.get("reverse", False)
             )
         
         elif name == "cut_extrude":
@@ -471,24 +735,87 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
                 arguments.get("depth", 10),
                 arguments.get("through_all", False),
                 arguments.get("both_directions", False),
-                arguments.get("unit")
+                arguments.get("unit"),
+                arguments.get("sketch"),
+                arguments.get("reverse", False)
             )
         
         elif name == "fillet_edges":
             result = sw_automation.fillet_edges(
                 arguments.get("radius", 2),
-                arguments.get("unit")
+                arguments.get("unit"),
+                arguments.get("edges")
             )
         
         elif name == "chamfer_edges":
             result = sw_automation.chamfer_edges(
                 arguments.get("distance", 2),
                 arguments.get("angle", 45),
-                arguments.get("unit")
+                arguments.get("unit"),
+                arguments.get("edges")
             )
         
         elif name == "list_features":
             result = _list_features_fixed()
+        
+        # Inspection and Editing Tools
+        elif name == "find_edges":
+            result = sw_automation.find_edges(arguments)
+        
+        elif name == "find_faces":
+            result = sw_automation.find_faces(arguments)
+        
+        elif name == "get_dimensions":
+            result = sw_automation.get_dimensions(
+                arguments.get("contains"), arguments.get("unit"))
+        
+        elif name == "set_dimensions":
+            result = sw_automation.set_dimensions(
+                arguments.get("changes") or [],
+                arguments.get("unit"),
+                arguments.get("keep_on_error", False)
+            )
+        
+        elif name == "screenshot":
+            result = sw_automation.screenshot(
+                arguments.get("view", "current"),
+                arguments.get("width", 1000),
+                arguments.get("height", 700)
+            )
+        
+        elif name == "list_components":
+            result = sw_automation.list_components(arguments.get("contains"))
+        
+        elif name == "check_model":
+            result = sw_automation.check_model(arguments.get("unit"))
+        
+        elif name == "undo":
+            result = sw_automation.undo(arguments.get("steps", 1))
+        
+        elif name == "rebuild":
+            result = sw_automation.rebuild(
+                arguments.get("force", False), arguments.get("unit"))
+        
+        elif name == "set_material":
+            result = sw_automation.set_material(
+                arguments.get("assignments"),
+                arguments.get("search"),
+                arguments.get("all_configurations", False),
+                arguments.get("include_toolbox", False)
+            )
+        
+        elif name == "measure":
+            result = sw_automation.measure(
+                arguments.get("items") or [], arguments.get("unit"))
+        
+        elif name == "export":
+            result = sw_automation.export(
+                arguments.get("filepath", ""),
+                arguments.get("face"),
+                arguments.get("overwrite", False),
+                arguments.get("quality"),
+                arguments.get("unit")
+            )
         
         # Sketch Management Tools
         elif name == "close_sketch":
@@ -521,11 +848,19 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
             result = sw_automation._result(False, f"Unknown tool: {name}", SwErrors.swUnknownError)
         
         logger.info(f"Result: success={result['success']}")
-        return [TextContent(type="text", text=format_result(result))]
+        content = [TextContent(type="text", text=format_result(result))]
+        if result.get("image_png"):
+            content.append(ImageContent(
+                type="image", mimeType="image/png",
+                data=base64.b64encode(result["image_png"]).decode("ascii")))
+        return content
         
     except Exception as e:
         logger.error(f"Tool error: {e}\n{traceback.format_exc()}")
         return [TextContent(type="text", text=f"[ERROR] {e}")]
+    
+    finally:
+        sw_automation._target_doc = None
 
 
 # ============================================================================
@@ -610,12 +945,7 @@ def _execute_python_fixed(code: str) -> Dict:
             "success": True,
             "message": "\n\n".join(message_parts),
             "error_code": 0,
-            "error_name": "swSuccess",
-            "data": {
-                "stdout": stdout_text,
-                "stderr": stderr_text,
-                "result": str(result_val) if result_val is not None else None
-            }
+            "error_name": "swSuccess"
         }
         
     except SyntaxError as e:
@@ -658,11 +988,8 @@ def _list_features_fixed() -> Dict:
         
         features = []
         
-        # FIXED: FirstFeature is a property in SW 2025 COM, not a method
-        try:
-            feat = doc.FirstFeature
-        except AttributeError:
-            feat = doc.FirstFeature()
+        com_get = sw_automation._com_get
+        feat = com_get(doc, "FirstFeature")
         
         while feat is not None:
             try:
@@ -677,17 +1004,15 @@ def _list_features_fixed() -> Dict:
                 
                 # FIXED: GetTypeName2 is a property in SW 2025 COM
                 try:
-                    feat_type = feat.GetTypeName2
-                    if callable(feat_type):
-                        feat_type = feat_type()
+                    feat_type = com_get(feat, "GetTypeName2")
                 except:
                     try:
-                        feat_type = feat.GetTypeName()
+                        feat_type = com_get(feat, "GetTypeName")
                     except:
                         feat_type = "<unknown>"
                 
                 try:
-                    suppressed = feat.IsSuppressed()
+                    suppressed = com_get(feat, "IsSuppressed")
                 except:
                     suppressed = False
                 
@@ -706,9 +1031,7 @@ def _list_features_fixed() -> Dict:
             
             # FIXED: GetNextFeature is a property in SW 2025 COM
             try:
-                feat = feat.GetNextFeature
-                if callable(feat):
-                    feat = feat()
+                feat = com_get(feat, "GetNextFeature")
             except:
                 break
         
@@ -834,7 +1157,9 @@ def _get_sketch_status_handler() -> Dict:
                     if feat_type == "ProfileFeature":
                         info["sketch_count"] += 1
                         info["sketch_names"].append(feat.Name)
-                    elif feat_type == "Extrusion":
+                    # GetTypeName2 can report "ICE" for both bosses and cuts
+                    elif feat_type == "Extrusion" or (
+                            feat_type == "ICE" and feat.GetTypeName == "Boss"):
                         info["extrusion_count"] += 1
                 except:
                     pass

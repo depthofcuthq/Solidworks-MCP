@@ -108,51 +108,51 @@ class FeatureOperations:
             logger.debug(f"_get_sketch_info error: {e}")
         return info
     
-    def _close_and_select_sketch(self, doc) -> tuple:
+    def _close_and_select_sketch(self, doc, sketch: str = None) -> tuple:
         """
-        Close active sketch if open, find and select the last sketch.
+        Close the open sketch, if any, and select the one to use.
+        
+        Without a name that is the sketch being edited, else the last one in
+        the tree, provided no feature uses it yet.
         
         Returns:
             Tuple of (success: bool, sketch_name: str, error_msg: str)
         """
         try:
-            # Step 1: Close active sketch if one is open
-            try:
-                active_sketch = doc.SketchManager.ActiveSketch
-                if active_sketch is not None:
-                    doc.SketchManager.InsertSketch(True)
-                    logger.debug("Closed active sketch")
-            except:
-                # Try closing anyway
-                try:
-                    doc.InsertSketch2(True)
-                except:
-                    pass
+            open_name = None
+            active_sketch = doc.SketchManager.ActiveSketch
+            if active_sketch is not None:
+                open_name = active_sketch.Name
+                doc.SketchManager.InsertSketch(True)
             
-            # Step 2: Clear selection
             doc.ClearSelection2(True)
             
-            # Step 3: Find the last sketch
-            sketch_name = self._find_last_sketch(doc)
-            if not sketch_name:
+            sketches = {f.Name: f for f in self._features(doc)
+                        if self._com_get(f, "GetTypeName2") == "ProfileFeature"}
+            if not sketches:
                 return False, "", "No sketch found in feature tree"
             
-            # Step 4: Select the sketch
-            empty_callout = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
-            selected = doc.Extension.SelectByID2(
-                sketch_name, "SKETCH", 0, 0, 0, False, 0, empty_callout, 0
-            )
+            if sketch:
+                name = next((n for n in sketches if n.lower() == sketch.strip().lower()), None)
+                if name is None:
+                    return False, sketch, f"No sketch named '{sketch}'"
+            elif open_name:
+                name = open_name
+                if name not in sketches:
+                    return False, name, f"Sketch '{name}' is empty"
+            else:
+                name = list(sketches)[-1]
+                users = [c.Name for c in
+                         self._com_get(sketches[name], "GetChildren") or []]
+                if users:
+                    return False, name, (
+                        f"The last sketch, '{name}', is already used by "
+                        f"{', '.join(users)}. Pass sketch='{name}' to use it again, "
+                        "or name another sketch")
             
-            if not selected:
-                # Fallback: try pythoncom.Nothing
-                selected = doc.Extension.SelectByID2(
-                    sketch_name, "SKETCH", 0, 0, 0, False, 0, pythoncom.Nothing, 0
-                )
-            
-            if not selected:
-                return False, sketch_name, f"Could not select sketch '{sketch_name}'"
-            
-            return True, sketch_name, ""
+            if not sketches[name].Select2(False, 0):
+                return False, name, f"Could not select sketch '{name}'"
+            return True, name, ""
             
         except Exception as e:
             return False, "", f"Error in sketch selection: {e}"
@@ -162,7 +162,8 @@ class FeatureOperations:
     # ========================================================================
     
     def extrude_sketch(self, depth: float = 10, both_directions: bool = False,
-                       unit: str = None) -> Dict:
+                       unit: str = None, sketch: str = None,
+                       reverse: bool = False) -> Dict:
         """
         Extrude the active sketch (Boss-Extrude)
         FIXED v4.0: Properly closes sketch, selects it, uses 23-param FeatureExtrusion2
@@ -171,6 +172,8 @@ class FeatureOperations:
             depth: Extrusion depth
             both_directions: Extrude in both directions (mid-plane)
             unit: Unit for depth
+            sketch: Name of the sketch to use (default: the open or last one)
+            reverse: Extrude the other way
         
         Returns:
             Result dictionary
@@ -185,16 +188,14 @@ class FeatureOperations:
             unit_str = unit or self._units.default_unit.value
             
             # Step 1: Close sketch and select it
-            success, sketch_name, error_msg = self._close_and_select_sketch(doc)
+            success, sketch_name, error_msg = self._close_and_select_sketch(doc, sketch)
+            volume = self._volume(doc)
             if not success:
                 sketch_info = self._get_sketch_info(doc)
                 return self._result(False,
                     f"Extrusion failed: {error_msg}. "
-                    f"Sketches found: {sketch_info['sketch_count']} {sketch_info['sketch_names']}. "
-                    f"Active sketch: {sketch_info['has_active_sketch']}. "
-                    f"Try: create_sketch → draw geometry → extrude_sketch",
-                    SwErrors.swFeatureError,
-                    {"diagnostics": sketch_info})
+                    f"Sketches: {sketch_info['sketch_names']}",
+                    SwErrors.swFeatureError)
             
             # Step 2: Determine end condition
             end_cond = 6 if both_directions else 0  # 6=MidPlane, 0=Blind
@@ -208,7 +209,7 @@ class FeatureOperations:
                 feat = doc.FeatureManager.FeatureExtrusion2(
                     True,           # Sd - single direction
                     False,          # Flip
-                    False,          # Dir - direction
+                    reverse,        # Dir - direction
                     end_cond,       # T1 - end condition (0=Blind, 6=MidPlane)
                     0,              # T2 - end condition 2
                     depth_m,        # D1 - depth
@@ -239,7 +240,7 @@ class FeatureOperations:
             if feat is None:
                 try:
                     feat = doc.FeatureManager.FeatureExtrusion2(
-                        True, False, False, end_cond, 0,
+                        True, False, reverse, end_cond, 0,
                         depth_m, depth_m,
                         False, False, False, False,
                         0.0, 0.0,
@@ -255,7 +256,7 @@ class FeatureOperations:
             if feat is None:
                 try:
                     feat = doc.FeatureManager.FeatureExtrusion3(
-                        True, False, False, end_cond, 0,
+                        True, False, reverse, end_cond, 0,
                         depth_m, 0,
                         False, False, False, False,
                         0.0, 0.0,
@@ -280,12 +281,10 @@ class FeatureOperations:
             direction = "both directions (mid-plane)" if both_directions else "one direction"
             
             return self._result(True,
-                f"Extruded {depth}{unit_str} ({direction}) [{method_used}]",
+                f"{feat.Name}: extruded {depth}{unit_str} ({direction})",
                 SwErrors.swSuccess,
-                {"depth": depth, "unit": unit_str,
-                 "both_directions": both_directions,
-                 "sketch_name": sketch_name,
-                 "api_method": method_used})
+                {"feature": feat.Name, "sketch": sketch_name,
+                 **self._volume_change(volume, doc, unit)})
             
         except Exception as e:
             logger.error(f"Extrude error: {e}\n{traceback.format_exc()}")
@@ -296,7 +295,8 @@ class FeatureOperations:
     # ========================================================================
     
     def cut_extrude(self, depth: float = 10, through_all: bool = False,
-                    both_directions: bool = False, unit: str = None) -> Dict:
+                    both_directions: bool = False, unit: str = None,
+                    sketch: str = None, reverse: bool = False) -> Dict:
         """
         Cut extrude (remove material)
         FIXED v4.0: Proper sketch handling and parameter counts
@@ -306,6 +306,8 @@ class FeatureOperations:
             through_all: Cut through entire model
             both_directions: Cut in both directions
             unit: Unit for depth
+            sketch: Name of the sketch to use (default: the open or last one)
+            reverse: Cut the other way
         
         Returns:
             Result dictionary
@@ -320,22 +322,24 @@ class FeatureOperations:
             unit_str = unit or self._units.default_unit.value
             
             # Step 1: Close sketch and select it
-            success, sketch_name, error_msg = self._close_and_select_sketch(doc)
+            success, sketch_name, error_msg = self._close_and_select_sketch(doc, sketch)
+            volume = self._volume(doc)
             if not success:
                 sketch_info = self._get_sketch_info(doc)
                 return self._result(False,
                     f"Cut failed: {error_msg}. "
-                    f"Sketches: {sketch_info['sketch_names']}. "
-                    f"Ensure sketch is on an existing face.",
-                    SwErrors.swFeatureError,
-                    {"diagnostics": sketch_info})
+                    f"Sketches: {sketch_info['sketch_names']}",
+                    SwErrors.swFeatureError)
             
             # Determine end condition
+            single_direction = True
+            end_cond_2 = 0
             if through_all:
+                end_cond = 1  # swEndCondThroughAll
                 if both_directions:
-                    end_cond = 2  # swEndCondThroughAllBoth
-                else:
-                    end_cond = 1  # swEndCondThroughAll
+                    # Needs a second direction that is also through all
+                    single_direction = False
+                    end_cond_2 = 1
                 cut_depth = 0
             else:
                 if both_directions:
@@ -351,11 +355,11 @@ class FeatureOperations:
             # Verified working parameter signature from SolidWorks API testing
             try:
                 feat = doc.FeatureManager.FeatureCut3(
-                    True,           # Sd - single direction
+                    single_direction,  # Sd - single direction
                     False,          # Flip
-                    False,          # Dir
+                    reverse,        # Dir
                     end_cond,       # T1 - end condition
-                    0,              # T2 - end condition 2
+                    end_cond_2,     # T2 - end condition 2
                     cut_depth,      # D1 - depth
                     0,              # D2 - depth 2
                     False, False,   # Dchk1, Dchk2 - draft on/off
@@ -378,11 +382,11 @@ class FeatureOperations:
             if feat is None:
                 try:
                     feat = doc.FeatureManager.FeatureCut4(
-                        True,           # Sd
+                        single_direction,  # Sd
                         False,          # Flip
-                        False,          # Dir
+                        reverse,        # Dir
                         end_cond,       # T1
-                        0,              # T2
+                        end_cond_2,     # T2
                         cut_depth,      # D1
                         0,              # D2
                         False, False,   # Dchk1, Dchk2
@@ -405,17 +409,17 @@ class FeatureOperations:
             if feat is None:
                 return self._result(False,
                     f"Cut failed on sketch '{sketch_name}'. "
-                    f"Ensure sketch is drawn on an existing face with a closed profile.",
+                    f"It needs a closed profile that meets the solid in the cut "
+                    f"direction - try reverse={str(not reverse).lower()}",
                     SwErrors.swFeatureError,
                     {"sketch_name": sketch_name})
             
             cut_type = "through all" if through_all else f"{depth}{unit_str}"
             
-            return self._result(True, f"Cut extrude: {cut_type} [{method_used}]",
+            return self._result(True, f"{feat.Name}: cut {cut_type}",
                               SwErrors.swSuccess,
-                              {"depth": depth, "through_all": through_all,
-                               "sketch_name": sketch_name,
-                               "api_method": method_used})
+                              {"feature": feat.Name, "sketch": sketch_name,
+                               **self._volume_change(volume, doc, unit)})
             
         except Exception as e:
             logger.error(f"Cut extrude error: {e}\n{traceback.format_exc()}")
@@ -425,18 +429,19 @@ class FeatureOperations:
     # Fillet
     # ========================================================================
     
-    def fillet_edges(self, radius: float = 2, unit: str = None) -> Dict:
+    def fillet_edges(self, radius: float = 2, unit: str = None,
+                     edges: list = None) -> Dict:
         """
-        Add fillet to selected edges
+        Add fillet to edges
         
         Args:
             radius: Fillet radius
             unit: Unit for radius
+            edges: IDs from find_edges (or find_faces, for all edges of a face).
+                   Uses the current selection if omitted
         
         Returns:
             Result dictionary
-        
-        Note: Select edges first using execute_python or manual selection
         """
         try:
             doc, err = self.get_active_doc()
@@ -445,13 +450,20 @@ class FeatureOperations:
             
             radius_m = self._units.to_meters(radius, unit)
             
+            try:
+                count = self._select_for_feature(doc, edges)
+            except ValueError as e:
+                return self._result(False, f"Fillet not created: {e}",
+                                  SwErrors.swSelectionError)
+            volume = self._volume(doc)
+            
             feat = None
             method_used = ""
             
             # Method 1: FeatureFillet3
             try:
                 feat = doc.FeatureManager.FeatureFillet3(
-                    195, radius_m, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    195, radius_m, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  # 14 args
                 )
                 if feat:
                     method_used = "FeatureFillet3"
@@ -469,14 +481,16 @@ class FeatureOperations:
             
             if feat is None:
                 return self._result(False,
-                    "Fillet failed - select edges first (use execute_python to select edges programmatically)",
+                    f"SolidWorks could not fillet these {count} item(s) at this radius - "
+                    "try a smaller radius or fewer edges",
                     SwErrors.swFeatureError)
             
             unit_str = unit or self._units.default_unit.value
             
-            return self._result(True, f"Fillet: r={radius}{unit_str} [{method_used}]",
+            return self._result(True, f"{feat.Name}: r={radius}{unit_str} on {count} item(s)",
                               SwErrors.swSuccess,
-                              {"radius": radius, "unit": unit_str})
+                              {"feature": feat.Name,
+                               **self._volume_change(volume, doc, unit)})
             
         except Exception as e:
             logger.error(f"Fillet error: {e}\n{traceback.format_exc()}")
@@ -487,9 +501,15 @@ class FeatureOperations:
     # ========================================================================
     
     def chamfer_edges(self, distance: float = 2, angle: float = 45,
-                      unit: str = None) -> Dict:
+                      unit: str = None, edges: list = None) -> Dict:
         """
-        Add chamfer to selected edges
+        Add chamfer to edges
+        
+        Args:
+            distance: Chamfer distance
+            angle: Chamfer angle in degrees
+            unit: Unit for distance
+            edges: IDs from find_edges. Uses the current selection if omitted
         """
         try:
             doc, err = self.get_active_doc()
@@ -500,25 +520,37 @@ class FeatureOperations:
             dist_m = self._units.to_meters(distance, unit)
             angle_rad = math.radians(angle)
             
+            try:
+                count = self._select_for_feature(doc, edges)
+            except ValueError as e:
+                return self._result(False, f"Chamfer not created: {e}",
+                                  SwErrors.swSelectionError)
+            volume = self._volume(doc)
+            
             feat = None
             
             try:
                 feat = doc.FeatureManager.InsertFeatureChamfer(
-                    1, dist_m, angle_rad, dist_m, 0, False, False
+                    4,          # Options - tangent propagation
+                    1,          # ChamferType - angle/distance
+                    dist_m, angle_rad,
+                    0,          # OtherDist
+                    0, 0, 0     # Vertex chamfer distances
                 )
             except Exception as e:
                 logger.debug(f"InsertFeatureChamfer failed: {e}")
             
             if feat is None:
                 return self._result(False,
-                    "Chamfer failed - select edges first",
+                    f"SolidWorks could not chamfer these {count} item(s) at this size",
                     SwErrors.swFeatureError)
             
             unit_str = unit or self._units.default_unit.value
             
-            return self._result(True, f"Chamfer: {distance}{unit_str} x {angle}\u00b0",
+            return self._result(True, f"{feat.Name}: {distance}{unit_str} x {angle}\u00b0 on {count} item(s)",
                               SwErrors.swSuccess,
-                              {"distance": distance, "angle": angle, "unit": unit_str})
+                              {"feature": feat.Name,
+                               **self._volume_change(volume, doc, unit)})
             
         except Exception as e:
             logger.error(f"Chamfer error: {e}\n{traceback.format_exc()}")

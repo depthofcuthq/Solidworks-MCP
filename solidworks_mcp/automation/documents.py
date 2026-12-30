@@ -191,6 +191,12 @@ class DocumentOperations:
             
             title = self._get_doc_title(doc)
             
+            # OpenDoc6 does not switch to a document that was already loaded, so
+            # activate it or later edits would go to whatever was active before.
+            err = self._activate(doc)
+            if err:
+                return err
+            
             return self._result(True, f"Opened: {title}",
                               SwErrors.swSuccess,
                               {"name": title, "path": filepath})
@@ -198,6 +204,22 @@ class DocumentOperations:
         except Exception as e:
             logger.error(f"Open document error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swFileLoadError)
+    
+    def _save_in_place(self, doc) -> Optional[Dict]:
+        """Save doc to its existing path. Returns None, or an error result."""
+        if not self._get_doc_path(doc):
+            return self._result(False,
+                "Document has never been saved - provide a filepath",
+                SwErrors.swFileSaveError)
+        
+        errors = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        warnings = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        
+        # Save3 returns True on success; 1 = swSaveAsOptions_Silent
+        if not doc.Save3(1, errors, warnings):
+            return self._result(False, f"Save failed (code {errors.value})",
+                              SwErrors.swFileSaveError)
+        return None
     
     def save_document(self, filepath: str = None) -> Dict:
         """
@@ -225,6 +247,7 @@ class DocumentOperations:
                 if dir_path and not os.path.exists(dir_path):
                     os.makedirs(dir_path)
                 
+                old_key = self._doc_key(doc)
                 saved = False
                 method_used = ""
                 
@@ -272,16 +295,15 @@ class DocumentOperations:
                     return self._result(False, "Save failed - all methods attempted",
                                       SwErrors.swFileSaveError)
                 
+                self._move_ids(old_key, self._doc_key(doc))
                 return self._result(True, f"Saved: {filepath} [{method_used}]",
                                   SwErrors.swSuccess,
                                   {"path": filepath, "method": method_used})
             else:
                 # Save in place
-                result = doc.Save3(0, 0, 0)
-                
-                if result != 0:
-                    return self._result(False, f"Save failed (code {result})",
-                                      SwErrors.swFileSaveError)
+                err = self._save_in_place(doc)
+                if err:
+                    return err
                 
                 path = self._get_doc_path(doc)
                 return self._result(True, f"Saved: {path}",
@@ -291,12 +313,27 @@ class DocumentOperations:
             logger.error(f"Save error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swFileSaveError)
     
-    def close_document(self, save: bool = False) -> Dict:
+    def _unsaved(self, doc) -> list:
+        """Names of documents whose changes would be lost by closing doc"""
+        unsaved = []
+        if self._com_get(doc, "GetSaveFlag"):
+            unsaved.append(self._get_doc_title(doc))
+        if self._com_get(doc, "GetType") == SwDocumentTypes.swDocASSEMBLY:
+            # Parts with no window of their own are unloaded with the assembly
+            used = {self._com_get(c, "GetPathName").lower()
+                    for c in doc.GetComponents(False) or []}
+            unsaved += [self._get_doc_title(d) for d in self._open_documents()
+                        if not d.Visible and self._com_get(d, "GetSaveFlag")
+                        and self._get_doc_path(d).lower() in used]
+        return unsaved
+    
+    def close_document(self, save: bool = False, discard: bool = False) -> Dict:
         """
         Close the active document
         
         Args:
             save: Save before closing
+            discard: Close even though unsaved changes will be lost
         
         Returns:
             Result dictionary
@@ -307,14 +344,26 @@ class DocumentOperations:
                 return self._result(True, "No document to close")
             
             title = self._get_doc_title(doc)
+            key = self._doc_key(doc)
             
             if save:
-                doc.Save3(0, 0, 0)
+                # Keep the document open if the save fails
+                err = self._save_in_place(doc)
+                if err:
+                    return err
+            
+            unsaved = self._unsaved(doc)
+            if unsaved and not discard:
+                return self._result(False,
+                    f"Not closed: unsaved changes in {', '.join(unsaved)}. "
+                    "Save them, or pass discard=true to lose them",
+                    SwErrors.swFileSaveError, {"unsaved": unsaved})
             
             self._sw_app.CloseDoc(title)
+            self._forget_ids(key)
             
-            return self._result(True, f"Closed: {title}",
-                              SwErrors.swSuccess, {"document": title})
+            return self._result(True, f"Closed: {title}", SwErrors.swSuccess,
+                                {"document": title, "discarded": unsaved})
             
         except Exception as e:
             logger.error(f"Close error: {e}\n{traceback.format_exc()}")
@@ -339,7 +388,7 @@ class DocumentOperations:
                 3: "Drawing"
             }
             
-            doc_type = doc.GetType()
+            doc_type = self._com_get(doc, "GetType")
             title = self._get_doc_title(doc)
             path = self._get_doc_path(doc)
             
@@ -371,14 +420,12 @@ class DocumentOperations:
                     return r
             
             docs = []
-            doc = self._sw_app.GetFirstDocument()
+            doc = self._com_get(self._sw_app, "GetFirstDocument")
             
-            while doc:
+            while doc is not None:
                 try:
-                    title = doc.GetTitle
-                    if callable(title):
-                        title = title()
-                    doc_type = doc.GetType()
+                    title = self._get_doc_title(doc)
+                    doc_type = self._com_get(doc, "GetType")
                     
                     type_names = {1: "Part", 2: "Assembly", 3: "Drawing"}
                     
@@ -389,7 +436,7 @@ class DocumentOperations:
                 except:
                     pass
                 
-                doc = doc.GetNext()
+                doc = self._com_get(doc, "GetNext")
             
             return self._result(True, f"{len(docs)} document(s) open",
                               SwErrors.swSuccess, {"documents": docs})
