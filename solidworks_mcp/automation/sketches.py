@@ -7,6 +7,7 @@ Create sketches and draw 2D geometry.
 import math
 import logging
 import traceback
+from contextlib import contextmanager
 from typing import Optional, Dict, List, Tuple
 
 import win32com.client
@@ -26,6 +27,23 @@ class SketchOperations:
     - _result(): Result factory method
     - _units: UnitConverter instance
     """
+    
+    @contextmanager
+    def _exact_geometry(self, doc):
+        """
+        Add sketch entities at exactly the requested coordinates.
+        
+        Without AddToDB, SolidWorks applies its interactive snapping, e.g. a
+        line drawn slightly off horizontal is silently made horizontal.
+        """
+        manager = doc.SketchManager
+        previous = manager.AddToDB
+        manager.AddToDB = True
+        try:
+            yield manager
+        finally:
+            manager.AddToDB = previous
+            self._com_get(doc, "GraphicsRedraw2")
     
     def create_sketch(self, plane: str = "Front") -> Dict:
         """
@@ -61,14 +79,16 @@ class SketchOperations:
             doc.InsertSketch2(True)
             
             return self._result(True, f"Sketch created on {plane_name}",
-                              SwErrors.swSuccess, {"plane": plane_name})
+                              SwErrors.swSuccess,
+                              {"plane": plane_name,
+                               "sketch": doc.SketchManager.ActiveSketch.Name})
             
         except Exception as e:
             logger.error(f"Create sketch error: {e}\n{traceback.format_exc()}")
             return self._result(False, f"Error: {e}", SwErrors.swSketchError)
     
     def create_sketch_on_face(self, x: float = 0, y: float = 0, z: float = 0,
-                              unit: str = None) -> Dict:
+                              unit: str = None, face: str = None) -> Dict:
         """
         Create a new sketch on a face selected by coordinate.
         ADDED v4.1: Enables cut-extrude on existing body faces (not just ref planes).
@@ -76,6 +96,7 @@ class SketchOperations:
         Args:
             x, y, z: Coordinates (in user units) of a point ON the target face
             unit: Unit for coordinates (uses default if None)
+            face: Face ID from find_faces, used instead of the coordinates
         
         Returns:
             Result dictionary
@@ -94,11 +115,17 @@ class SketchOperations:
             # Clear any selection
             doc.ClearSelection2(True)
             
-            # Select face at the given coordinates
-            empty_callout = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
-            selected = doc.Extension.SelectByID2(
-                "", "FACE", x_m, y_m, z_m, False, 0, empty_callout, 0
-            )
+            if face:
+                try:
+                    selected = self._entity(doc, face).Select2(False, 0)
+                except ValueError as e:
+                    return self._result(False, str(e), SwErrors.swInvalidInput)
+            else:
+                # Select face at the given coordinates
+                empty_callout = win32com.client.VARIANT(pythoncom.VT_DISPATCH, None)
+                selected = doc.Extension.SelectByID2(
+                    "", "FACE", x_m, y_m, z_m, False, 0, empty_callout, 0
+                )
             
             if not selected:
                 return self._result(False,
@@ -109,10 +136,13 @@ class SketchOperations:
             # Insert sketch on the selected face
             doc.InsertSketch2(True)
             
-            return self._result(True,
-                f"Sketch created on face at ({x}, {y}, {z}) {unit_str}",
-                SwErrors.swSuccess,
-                {"face_point": {"x": x, "y": y, "z": z}, "unit": unit_str})
+            sketch = doc.SketchManager.ActiveSketch
+            if sketch is None:
+                return self._result(False, "Could not start a sketch - the face must be flat",
+                                  SwErrors.swSketchError)
+            where = f"{face}" if face else f"at ({x}, {y}, {z}) {unit_str}"
+            return self._result(True, f"Sketch created on face {where}",
+                SwErrors.swSuccess, {"sketch": sketch.Name})
             
         except Exception as e:
             logger.error(f"Create sketch on face error: {e}\n{traceback.format_exc()}")
@@ -162,7 +192,8 @@ class SketchOperations:
             y2_m = self._units.to_meters(y2, unit)
             
             # Draw line
-            line = doc.SketchManager.CreateLine(x1_m, y1_m, 0, x2_m, y2_m, 0)
+            with self._exact_geometry(doc) as manager:
+                line = manager.CreateLine(x1_m, y1_m, 0, x2_m, y2_m, 0)
             
             if line is None:
                 return self._result(False, "Failed - ensure sketch is active",
@@ -205,10 +236,11 @@ class SketchOperations:
             radius_m = self._units.to_meters(radius, unit)
             
             # Draw circle (center point and edge point)
-            circle = doc.SketchManager.CreateCircle(
-                x_m, y_m, 0,              # Center
-                x_m + radius_m, y_m, 0    # Edge point
-            )
+            with self._exact_geometry(doc) as manager:
+                circle = manager.CreateCircle(
+                    x_m, y_m, 0,              # Center
+                    x_m + radius_m, y_m, 0    # Edge point
+                )
             
             if circle is None:
                 return self._result(False, "Failed - ensure sketch is active",
@@ -250,9 +282,10 @@ class SketchOperations:
             y2_m = self._units.to_meters(y2, unit)
             
             # Draw rectangle
-            rect = doc.SketchManager.CreateCornerRectangle(
-                x1_m, y1_m, 0, x2_m, y2_m, 0
-            )
+            with self._exact_geometry(doc) as manager:
+                rect = manager.CreateCornerRectangle(
+                    x1_m, y1_m, 0, x2_m, y2_m, 0
+                )
             
             if rect is None:
                 return self._result(False, "Failed - ensure sketch is active",
@@ -307,12 +340,13 @@ class SketchOperations:
             y2 = cy_m + radius_m * math.sin(end_rad)
             
             # Draw arc (center, start, end, direction)
-            arc = doc.SketchManager.CreateArc(
-                cx_m, cy_m, 0,   # Center
-                x1, y1, 0,       # Start
-                x2, y2, 0,       # End
-                1                # Direction (1 = counter-clockwise)
-            )
+            with self._exact_geometry(doc) as manager:
+                arc = manager.CreateArc(
+                    cx_m, cy_m, 0,   # Center
+                    x1, y1, 0,       # Start
+                    x2, y2, 0,       # End
+                    1                # Direction (1 = counter-clockwise)
+                )
             
             if arc is None:
                 return self._result(False, "Failed - ensure sketch is active",
@@ -359,12 +393,13 @@ class SketchOperations:
             radius_m = self._units.to_meters(radius, unit)
             
             # Draw polygon
-            polygon = doc.SketchManager.CreatePolygon(
-                cx_m, cy_m, 0,               # Center
-                cx_m + radius_m, cy_m, 0,    # Vertex
-                sides,                        # Number of sides
-                False                         # Inscribed (False = circumscribed)
-            )
+            with self._exact_geometry(doc) as manager:
+                polygon = manager.CreatePolygon(
+                    cx_m, cy_m, 0,               # Center
+                    cx_m + radius_m, cy_m, 0,    # Vertex
+                    sides,                        # Number of sides
+                    False                         # Inscribed (False = circumscribed)
+                )
             
             if polygon is None:
                 return self._result(False, "Failed - ensure sketch is active",
@@ -405,7 +440,8 @@ class SketchOperations:
             y2_m = self._units.to_meters(y2, unit)
             
             # Draw centerline
-            line = doc.SketchManager.CreateCenterLine(x1_m, y1_m, 0, x2_m, y2_m, 0)
+            with self._exact_geometry(doc) as manager:
+                line = manager.CreateCenterLine(x1_m, y1_m, 0, x2_m, y2_m, 0)
             
             if line is None:
                 return self._result(False, "Failed - ensure sketch is active",

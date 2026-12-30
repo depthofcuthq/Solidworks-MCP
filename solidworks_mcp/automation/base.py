@@ -38,6 +38,17 @@ class SolidWorksAutomation:
         self._units = UnitConverter(self._config.default_unit)
         self._sw_exe_path = None
         
+        # Document the current tool call works on (None = the active one)
+        self._target_doc = None
+        
+        # Edge and face IDs: id -> (document key, persistent reference)
+        self._refs = {}
+        self._ref_ids = {}
+        self._ref_counts = {}
+        
+        # (database timestamps, materials by name)
+        self._material_cache = (None, {})
+        
         logger.info("SolidWorksAutomation initialized")
     
     # ========================================================================
@@ -250,6 +261,9 @@ class SolidWorksAutomation:
             if not result["success"]:
                 return None, result
         
+        if self._target_doc is not None:
+            return self._target_doc, None
+        
         doc = self._sw_app.ActiveDoc
         if doc is None:
             return None, self._result(False,
@@ -257,6 +271,87 @@ class SolidWorksAutomation:
                 SwErrors.swNoActiveDocument)
         
         return doc, None
+    
+    def _open_documents(self):
+        """Every loaded document, including parts loaded by an assembly"""
+        doc = self._com_get(self._sw_app, "GetFirstDocument")
+        while doc is not None:
+            yield doc
+            doc = self._com_get(doc, "GetNext")
+    
+    def use_document(self, name: str, activate: bool) -> Optional[Dict]:
+        """
+        Point the current tool call at a loaded document.
+        
+        Args:
+            name: File name (with or without extension) or full path
+            activate: Also make it the active document, as edits need
+        
+        Returns:
+            None if successful, otherwise an error result
+        """
+        if not self.is_connected:
+            result = self.connect()
+            if not result["success"]:
+                return result
+        
+        wanted = name.strip().lower()
+        exact, stems = [], []
+        for doc in self._open_documents():
+            title = self._get_doc_title(doc).lower()
+            path = self._get_doc_path(doc).lower()
+            if wanted in (title, path, os.path.basename(path)):
+                exact.append(doc)
+            elif wanted in (os.path.splitext(title)[0],
+                            os.path.splitext(os.path.basename(path))[0]):
+                stems.append(doc)
+        matches = exact or stems
+        if len(matches) != 1:
+            return self._result(False,
+                f"Document '{name}' is not open - use open_document first" if not matches
+                else f"'{name}' matches several open documents: "
+                     + ", ".join(self._get_doc_title(d) for d in matches),
+                SwErrors.swInvalidInput)
+        doc = matches[0]
+        
+        if activate:
+            err = self._activate(doc)
+            if err:
+                return err
+            doc = self._sw_app.ActiveDoc
+        self._target_doc = doc
+        return None
+    
+    def _activate(self, doc) -> Optional[Dict]:
+        """Make doc the active document. Returns None, or an error result."""
+        title = self._get_doc_title(doc)
+        active = self._sw_app.ActiveDoc
+        if active is not None and self._get_doc_title(active) == title:
+            return None
+        
+        errors = win32com.client.VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        # 1 = swDontRebuildActiveDoc
+        self._sw_app.ActivateDoc3(title, False, 1, errors)
+        active = self._sw_app.ActiveDoc
+        if active is None or self._get_doc_title(active) != title:
+            return self._result(False,
+                f"Could not make {title} the active document (error {errors.value})",
+                SwErrors.swFileLoadError)
+        return None
+    
+    @staticmethod
+    def _com_get(obj, name: str):
+        """
+        Read a zero-argument COM member that pywin32 may expose either as a
+        property (late binding) or as a method (early binding).
+        
+        COM objects are themselves callable, so callable() alone is not enough:
+        calling one invokes its default member and raises "Member not found".
+        """
+        value = getattr(obj, name)
+        if callable(value) and not hasattr(value, "_oleobj_"):
+            value = value()
+        return value
     
     def _get_doc_title(self, doc) -> str:
         """Get document title (handles property/method difference)"""
