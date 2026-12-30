@@ -1,5 +1,67 @@
 # SolidWorks MCP Server 🔧
 
+## About this fork
+
+This is a fork of [alisamsam/Solidworks-MCP](https://github.com/alisamsam/Solidworks-MCP). It fixes tools that failed or did the wrong thing, and adds tools for inspecting and editing existing models. There are now 37 tools. The rest of this README is from the original project, so its tool list and clone link don't cover these changes.
+
+Tested on SolidWorks 2024 SP5 only.
+
+**Fixed**
+
+- `list_open_documents` and `get_document_info` failed, and `list_features` returned an incomplete list.
+- `fillet_edges`, `chamfer_edges` and saving in place always failed.
+- `open_document` didn't switch to a file that was already loaded, so later edits went to the wrong document.
+- `cut_extrude` cut only one side when asked to cut through all in both directions.
+- Sketch geometry snapped to nearby positions instead of using the exact coordinates.
+- `requirements.txt` listed a package that doesn't exist and allowed `mcp` 2.x, which the server can't run on.
+
+**New tools**
+
+| Tool | Description |
+|------|-------------|
+| `find_edges`, `find_faces` | Find geometry by shape, direction, size and position. Returns IDs that other tools accept |
+| `get_dimensions`, `set_dimensions` | Read dimensions, or change several with one rebuild. Restores the old values if the rebuild fails |
+| `measure` | Clearance or overlap between components, and distance and angle between faces or edges |
+| `list_components` | Assembly tree with quantities and file paths |
+| `check_model` | Rebuild errors, size, volume, mass and material |
+| `screenshot` | Picture of the model from any standard view |
+| `rebuild`, `undo` | Rebuild a document, or step back and report what changed |
+| `set_material` | Set materials on several parts, or search the material names |
+| `export` | STEP and STL, or a flat face as DXF |
+
+**Changed**
+
+- Most tools take a `document`, so you can work on any open file by name.
+- `extrude_sketch` and `cut_extrude` take a sketch name and a `reverse` option.
+- `fillet_edges` and `chamfer_edges` take edge IDs. They still use the current selection if you give none.
+- Extrude, cut, fillet and chamfer report how much the volume changed.
+- `close_document` refuses to lose unsaved changes unless you pass `discard`.
+
+**Running it with uv**
+
+```bash
+git clone https://github.com/depthofcuthq/Solidworks-MCP.git
+```
+
+```json
+{
+  "mcpServers": {
+    "solidworks": {
+      "command": "C:\\path\\to\\uv.exe",
+      "args": [
+        "run", "--no-project", "--python", "3.12",
+        "--with-requirements", "C:\\path\\to\\Solidworks-MCP\\requirements.txt",
+        "python", "C:\\path\\to\\Solidworks-MCP\\solidworks_mcp_server.py"
+      ]
+    }
+  }
+}
+```
+
+> `execute_python` runs any Python code under your Windows account. Set your client to ask before running it.
+
+---
+
 > Automate SolidWorks using natural language through Claude AI and the Model Context Protocol (MCP)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
